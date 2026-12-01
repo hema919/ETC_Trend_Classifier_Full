@@ -1,84 +1,72 @@
-import pandas as pd
-import numpy as np
-from keras.models import Sequential
-from keras.layers import Dense, Dropout, Activation, Flatten
-from keras.layers import Conv1D, MaxPooling1D, LeakyReLU, PReLU
-from keras.utils import np_utils
-from keras.callbacks import CSVLogger, ModelCheckpoint
-import h5py
-import os
-import tensorflow as tf
-from keras.backend.tensorflow_backend import set_session
+#!/usr/bin/env python
+"""
+Baseline CNN model (modernised to TF2 + reproducible seeds).
+
+Changes from original:
+  - Removed deprecated TF1 Session / set_session / ConfigProto API
+  - Unified data path via utils.py
+  - Added reproducibility seed
+  - Added ModelCheckpoint + EarlyStopping callbacks
+  - Removed commented-out alternative architectures (use git history instead)
+
+Usage:
+    python CNN.py --data data/bitcoin2015to2017_close.h5
+"""
+
+import argparse
+
+from tensorflow.keras.callbacks import (CSVLogger, EarlyStopping,
+                                         ModelCheckpoint, ReduceLROnPlateau)
+from tensorflow.keras.layers import Conv1D, Dropout
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.optimizers import Adam
+
+from utils import configure_gpu, load_data, make_dirs, set_seeds, train_val_split
 
 
-# Use CNN to capture local temporal dependency of data in risk prediction or other related tasks.
-os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
-os.environ['CUDA_VISIBLE_DEVICES'] = '1'
-os.environ['TF_CPP_MIN_LOG_LEVEL']='2'
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--data', default='data/bitcoin2015to2017_close.h5')
+    parser.add_argument('--epochs', type=int, default=100)
+    parser.add_argument('--batch_size', type=int, default=8)
+    parser.add_argument('--gpu', default='0')
+    parser.add_argument('--seed', type=int, default=42)
+    args = parser.parse_args()
 
-config = tf.ConfigProto()
-config.gpu_options.allow_growth = True
-set_session(tf.Session(config=config))
+    set_seeds(args.seed)
+    configure_gpu(args.gpu)
+    make_dirs('weights', 'result')
 
+    datas, labels = load_data(args.data)
+    x_train, y_train, x_val, y_val = train_val_split(datas, labels)
 
-with h5py.File(''.join(['bitcoin2015to2017_close.h5']), 'r') as hf:
-    datas = hf['inputs'][:]
-    labels = hf['outputs'][:]
+    model = Sequential([
+        Conv1D(activation='relu',
+               input_shape=(datas.shape[1], datas.shape[2]),
+               strides=3, filters=8, kernel_size=20),
+        Dropout(0.5),
+        Conv1D(strides=4, filters=datas.shape[2], kernel_size=16),
+    ])
+    model.compile(loss='mse', optimizer=Adam(clipnorm=1.0))
 
-
-output_file_name='bitcoin2015to2017_close_CNN_2_relu'
-
-step_size = datas.shape[1]
-batch_size= 8
-nb_features = datas.shape[2]
-
-epochs = 100
-
-#split training validation
-training_size = int(0.8* datas.shape[0])
-training_datas = datas[:training_size,:]
-training_labels = labels[:training_size,:]
-validation_datas = datas[training_size:,:]
-validation_labels = labels[training_size:,:]
-#build model
-
-# 2 layers
-model = Sequential()
-
-
-model.add(Conv1D(activation='relu', input_shape=(step_size, nb_features), strides=3, filters=8, kernel_size=20))
-#model.add(PReLU())
-model.add(Dropout(0.5))
-model.add(Conv1D( strides=4, filters=nb_features, kernel_size=16))
-
-'''
-# 3 Layers
-model.add(Conv1D(activation='relu', input_shape=(step_size, nb_features), strides=3, filters=8, kernel_size=8))
-#model.add(LeakyReLU())
-model.add(Dropout(0.5))
-model.add(Conv1D(activation='relu', strides=2, filters=8, kernel_size=8))
-#model.add(LeakyReLU())
-model.add(Dropout(0.5))
-model.add(Conv1D( strides=2, filters=nb_features, kernel_size=8))
+    name = 'bitcoin2015to2017_close_CNN_2_relu'
+    model.fit(
+        x_train, y_train,
+        batch_size=args.batch_size,
+        epochs=args.epochs,
+        validation_data=(x_val, y_val),
+        callbacks=[
+            CSVLogger(f'result/{name}.csv', append=True),
+            ModelCheckpoint(f'weights/{name}-best.keras',
+                            monitor='val_loss', save_best_only=True, verbose=1),
+            EarlyStopping(monitor='val_loss', patience=15,
+                          restore_best_weights=True, verbose=1),
+            ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=7,
+                              min_lr=1e-6, verbose=1),
+        ],
+        verbose=1,
+    )
 
 
-# 4 layers
-model.add(Conv1D(activation='relu', input_shape=(step_size, nb_features), strides=2, filters=8, kernel_size=2))
-#model.add(LeakyReLU())
-model.add(Dropout(0.5))
-model.add(Conv1D(activation='relu', strides=2, filters=8, kernel_size=2))
-#model.add(LeakyReLU())
-model.add(Dropout(0.5))
-model.add(Conv1D(activation='relu', strides=2, filters=8, kernel_size=2))
-#model.add(LeakyReLU())
-model.add(Dropout(0.5))
-model.add(Conv1D( strides=2, filters=nb_features, kernel_size=2))
-'''
-
-model.compile(loss='mse', optimizer='adam')
-model.fit(training_datas, training_labels,verbose=1, batch_size=batch_size,validation_data=(validation_datas,validation_labels), epochs = epochs, callbacks=[CSVLogger(output_file_name+'.csv', append=True),ModelCheckpoint('weights/'+output_file_name+'-{epoch:02d}-{val_loss:.5f}.hdf5', monitor='val_loss', verbose=1,mode='min')])
-
-# model.fit(datas,labels)
-#model.save(output_file_name+'.h5')
-
-
+if __name__ == '__main__':
+    main()
